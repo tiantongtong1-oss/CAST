@@ -115,7 +115,8 @@ class FusedKNNBank(nn.Module):
                              else radius_candidates.to(device=features.device, dtype=torch.bool))
         # Confidence path wins on overlap; rescue is restricted to low confidence.
         radius_candidates = radius_candidates & ~confidence_mask
-        eligible = (confidence_mask | radius_candidates) & agreement_mask.bool()
+        agreement_mask = agreement_mask.to(device=features.device, dtype=torch.bool)
+        eligible = (confidence_mask | radius_candidates) & agreement_mask
         eligible &= torch.isfinite(features).all(dim=1) & (features.norm(dim=1) > 1e-8)
         eligible &= (labels >= 0) & (labels < self.num_classes)
         queries = F.normalize(torch.nan_to_num(features), dim=1)

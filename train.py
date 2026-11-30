@@ -7,13 +7,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torchvision import transforms
+from sklearn.metrics import f1_score
 
 import Networks
 from dataset import RafDataSet, FER
 from ema_utils import create_ema_teacher, select_dual_view_pseudo_labels, update_ema_teacher
 from prototype_utils import FeatureHook, PrototypeBank, prototype_weight_for_epoch
 from fused_knn import FusedKNNBank
-from training_pseudo_label_audit import TrainingPseudoLabelAudit
+from class_quota_rescue import plan_class_quota_rescue
+from training_pseudo_label_audit import CLASS_NAMES, TrainingPseudoLabelAudit
 from global_threshold import lambda_for_epoch, GlobalConfidenceMean, smooth_global_threshold
 import image_utils as util
 from randaugment import RandAugmentMC
@@ -88,6 +90,9 @@ def parse_args(argv=None):
 
     parser.add_argument('--rescue_warmup_epochs', type=int, default=3,
                         help='epoch index to enable emotion-group radius fallback')
+    parser.add_argument('--rescue_policy', choices=('original', 'class_quota'),
+                        default='class_quota',
+                        help='use original radius rescue or limit rescue by class and temporal agreement')
     parser.add_argument('--knn_support_threshold', type=float, default=0.7)
     args = parser.parse_args(argv)
     if not 0 <= args.knn_support_threshold <= 1:
@@ -167,10 +172,12 @@ def classifier_modulation_loss(model):
     return torch.mean((matrix + 1.0) / 2.0)
 
 
-def calculate_target_thresholds(model, loader, class_num, threshold_lambda, feature_hook):
+def calculate_target_thresholds(model, loader, class_num, threshold_lambda, feature_hook,
+                                collect_augmented=False):
     """One shared tau from ALL target train samples, no agreement filtering."""
     stats = GlobalConfidenceMean()
     memory_features, memory_predictions, memory_ids = [], [], []
+    augmented_predictions = []
     model.eval()
     with torch.no_grad():
         for original, augmented, _, sample_ids in loader:
@@ -183,15 +190,19 @@ def calculate_target_thresholds(model, loader, class_num, threshold_lambda, feat
             memory_predictions.append(F.softmax(logits1, dim=1).cpu())
             memory_ids.append(sample_ids.cpu())
             conf1 = F.softmax(logits1, dim=1).max(dim=1).values
-            conf2 = F.softmax(logits2, dim=1).max(dim=1).values
+            augmented_probs = F.softmax(logits2, dim=1)
+            conf2 = augmented_probs.max(dim=1).values
+            if collect_augmented:
+                augmented_predictions.append(augmented_probs.cpu())
             scores = torch.cat((conf1, conf2), dim=0)
             if not torch.isfinite(scores).all():
                 raise RuntimeError('Nonfinite target confidence during threshold scan')
             stats.add_batch(scores.double().sum().item(), scores.numel())
     threshold, mean = stats.threshold(threshold_lambda)
     # The existing selector indexes by class, so broadcast the SAME scalar.
-    return (torch.full((class_num,), threshold), mean, stats.count,
-            (torch.cat(memory_features), torch.cat(memory_predictions), torch.cat(memory_ids)))
+    target_memory = (torch.cat(memory_features), torch.cat(memory_predictions), torch.cat(memory_ids))
+    augmented_probs = torch.cat(augmented_predictions) if collect_augmented else None
+    return torch.full((class_num,), threshold), mean, stats.count, target_memory, augmented_probs
 
 
 def evaluate(model, loader, criterion, num_samples, epoch, split_name):
@@ -220,7 +231,14 @@ def evaluate(model, loader, criterion, num_samples, epoch, split_name):
     acc = float(bingo_cnt) / float(num_samples)
     print('[Epoch %d] Target %s accuracy: %.4f. Loss: %.3f' %
           (epoch, split_name, acc, avg_loss))
-    util.make_confucion_matrix(preds, labels)
+    if split_name == 'Test':
+        recall, _ = util.make_confucion_matrix(preds, labels)
+        macro_f1 = f1_score(torch.cat(labels), torch.cat(preds), labels=range(len(CLASS_NAMES)),
+                            average='macro', zero_division=0)
+        print('[Target Test] UAR: %.4f. Macro-F1: %.4f' % (np.mean(recall), macro_f1))
+        print('[Target Test] Per-class recall:', ' '.join(
+            f'{name}={value:.4f}' for name, value in zip(CLASS_NAMES, recall)
+        ))
     return acc
 
 
@@ -294,10 +312,13 @@ def run_training():
         args.backbone + '_' + args.data1 + '_' + args.data2
         + '_globaltau_fusedknn_l2_classproto_emotionr_q85q85_trainaudit_source_best.pth'
     )
+    use_class_quota = args.rescue_policy == 'class_quota'
+    rescue_suffix = '_class_quota' if use_class_quota else ''
     target_best_path = os.path.join(
         model_path,
         args.backbone + '_' + args.data1 + '_' + args.data2
-        + '_globaltau_fusedknn_l2_classproto_emotionr_q85q85_trainaudit_target_best.pth'
+        + '_globaltau_fusedknn_l2_classproto_emotionr_q85q85_trainaudit'
+        + rescue_suffix + '_target_best.pth'
     )
 
     print('---------------------------------------------------------------------------------------')
@@ -311,6 +332,7 @@ def run_training():
           (args.proto_weight, args.proto_temperature, args.proto_momentum,
            args.proto_source_anchor, args.proto_warmup_epochs, args.proto_ramp_epochs))
     print('半径补救：正负组均取 Q85，候选须通过严格双域 kNN。')
+    print('Radius rescue policy: %s' % args.rescue_policy)
     if args.epochs > 0:
         print('伪标签正确率在实际训练中统计，训练结束后输出最佳目标域验证轮次的三张表。')
     print('KNN fusion support threshold: %s' % args.knn_support_threshold)
@@ -502,14 +524,18 @@ def run_training():
     best_pseudo_label_audit = None
     global_step = 0
     previous_global_threshold = None
+    previous_agreed_labels = None
 
     for i in range(args.epochs):
         current_lambda = lambda_for_epoch(
             i, args.lambda_ramp_epochs, args.lambda_start,
             args.lambda_end, args.threshold_lambda,
         )
-        thresholds, global_mean, threshold_sample_count, target_memory = calculate_target_thresholds(
-            teacher, threshold_loader_target, class_num, current_lambda, teacher_feature_hook,
+        thresholds, global_mean, threshold_sample_count, target_memory, augmented_probs = (
+            calculate_target_thresholds(
+                teacher, threshold_loader_target, class_num, current_lambda, teacher_feature_hook,
+                collect_augmented=use_class_quota,
+            )
         )
         raw_global_threshold = current_lambda * global_mean
         previous_global_threshold = smooth_global_threshold(
@@ -523,7 +549,15 @@ def run_training():
             teacher, teacher_feature_hook, prototype_loader_source, prototype_bank, reliability_bank,
         )
         reliability_bank.set_target_memory(*target_memory)
-        del target_memory
+        enable_radius = i >= args.rescue_warmup_epochs
+        rescue_plan = None
+        if use_class_quota:
+            rescue_plan = plan_class_quota_rescue(
+                target_memory, augmented_probs, thresholds, reliability_bank,
+                previous_agreed_labels, enable_radius,
+            )
+            previous_agreed_labels = rescue_plan.agreed_labels_by_id
+        del target_memory, augmented_probs
         print('[Target Epoch %d] Target_KNN_Memory: %d' %
               (i, reliability_bank.memory_ids.numel()))
 
@@ -532,7 +566,6 @@ def run_training():
               'Global_Threshold: %.6f Threshold_View_Count: %d' %
               (i, global_mean, current_lambda, raw_global_threshold,
                thresholds[0].item(), threshold_sample_count))
-        enable_radius = i >= args.rescue_warmup_epochs
         print('[Target Epoch %d] Radius_Enabled: %s' % (i, enable_radius))
         print('[Target Epoch %d] Positive_R: %.8f Negative_R: %.8f' %
               (i, reliability_bank.group_radii[0].item(), reliability_bank.group_radii[1].item()))
@@ -582,6 +615,9 @@ def run_training():
                 if enable_radius:
                     radius_candidates = (agreement_mask & ~confidence_mask
                                          & reliability_bank.radius_accepts(teacher_reference_features, pseudo_targets))
+                raw_radius_candidates = radius_candidates
+                if rescue_plan is not None:
+                    radius_candidates = raw_radius_candidates & rescue_plan.matches(sample_ids, pseudo_targets)
                 final_mask, *_ = reliability_bank.select(
                     teacher_reference_features, pseudo_targets, confidence_mask,
                     agreement_mask, sample_ids,
@@ -593,7 +629,7 @@ def run_training():
             # Compare true labels only after the training masks are fixed.
             batch_pseudo_targets = pseudo_targets.cpu()
             audit_masks = torch.stack(
-                (agreement_mask, confidence_mask, radius_candidates, final_mask)
+                (agreement_mask, confidence_mask, raw_radius_candidates, final_mask)
             ).cpu().numpy()
             pseudo_label_audit.update(
                 batch_pseudo_targets.numpy(), target_truth.numpy(), *audit_masks
@@ -653,6 +689,8 @@ def run_training():
             train_loss3 += weight_loss.item()
             train_proto_loss += proto_loss.item()
             batch_count += 1
+        if rescue_plan is not None:
+            print(pseudo_label_audit.rescue_plan_markdown(i, rescue_plan))
         scheduler.step()
         print('[Target Epoch %d] Classification Loss: %.3f Affinity Loss: %.3f '
               'Weight Loss: %.3f Prototype Loss: %.3f ProtoWeight: %.4f LR: %.6f' %

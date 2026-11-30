@@ -41,6 +41,20 @@ class TrainingPseudoLabelAudit:
             self.counts[stage] += np.bincount(predictions[mask], minlength=len(CLASS_NAMES))
             self.correct[stage] += np.bincount(predictions[mask & matches], minlength=len(CLASS_NAMES))
 
+    def rescue_plan_markdown(self, epoch_index, plan):
+        planned = plan.planned_counts()
+        actual = self.counts['radius_final']
+        correct = self.correct['radius_final']
+        lines = [
+            f'[Target Epoch {epoch_index}] 按类补录',
+            '| 预测类别 | 轮初高置信通过数 | 补录上限 | 计划补录数 | 实际补录数 | 补录正确数 |',
+            '| --- | ---: | ---: | ---: | ---: | ---: |',
+        ]
+        for c, label in enumerate(CLASS_NAMES):
+            lines.append(f'| {label} | {plan.high_counts[c]} | {plan.quotas[c]} | '
+                         f'{planned[c]} | {actual[c]} | {correct[c]} |')
+        return '\n'.join(lines)
+
     def markdown(self, epoch_index):
         def rate(numerator, denominator):
             return f'{numerator / denominator:.2%}' if denominator else '—'

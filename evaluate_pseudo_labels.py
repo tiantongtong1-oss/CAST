@@ -149,6 +149,9 @@ def main():
     # Repository checkpoints contain tensors, primitives, dicts and lists only.
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
     config = checkpoint.get('args', {})
+    training_rescue_policy = config.get('rescue_policy', 'original')
+    if training_rescue_policy == 'class_quota':
+        print('Snapshot uses original radius rescue. See training logs for the class-quota audit.')
     epoch = args.epoch_index if args.epoch_index is not None else checkpoint.get('epoch')
     if not isinstance(epoch, int) or epoch < 0:
         p.error('Specify a nonnegative --epoch_index')
@@ -268,6 +271,7 @@ def main():
                     group_radii=bank.group_radii.cpu().tolist(),
                     group_radius_ready=bank.group_radius_ready.cpu().tolist(),
                     rescue_rule='both source and target kNN argmax agree; shared support threshold',
+                    snapshot_rescue_policy='original', training_rescue_policy=training_rescue_policy,
                     cross_split_byte_and_path_overlap_check='validation-only; target duplicates allowed',
                     validation_split=validation_split, validation_overlap_images=overlap_count,
                     test_accessed=False, heldout_count=len(heldout),

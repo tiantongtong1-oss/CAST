@@ -44,8 +44,42 @@ flag expects a full CAST model, including its expression classifier. Use
 of 32 for each. The trainer writes logs under `logs/` and checkpoints under
 `models/rafdb_fer/`.
 
-The offline auditor reads the backbone from the training checkpoint. To run a
-snapshot audit with a recomputed threshold:
+### Compare the two radius rescue policies
+
+Run both policies with the same CAST source checkpoint, splits and target-stage
+hyperparameters. To keep every checkpoint across repeats, launch the trainer
+by absolute path from a fresh output directory for each run. The trainer
+creates timestamped logs under `logs/` in the repository.
+
+| Argument | Radius rescue |
+| --- | --- |
+| `--rescue_policy original` | Original Q85/Q85 with strict source and target kNN |
+| `--rescue_policy class_quota` (default) | Q85/Q85 with strict dual-domain kNN, two-epoch agreement and per-class caps |
+
+In class-quota mode, each epoch starts with a scan of the EMA teacher's
+predictions on the original view and one weakly augmented view of FER train
+images. Let `n` be a class's count of double-view, high-confidence predictions
+that pass fused kNN, and `m` the median of the positive counts. The cap is
+`min(max(0, floor(m - n)), max(5, ceil(0.2 * n)))` and is zero for every class
+when all counts are zero. A candidate must agree in both views in the current
+and previous epoch-start scans and keep the same class. It must currently be
+below the high-confidence threshold and pass the Q85 group radius and strict
+dual-domain kNN. Within a class, the plan ranks candidates by fused support,
+then by the lower of the two confidence scores, both descending. Sample ID
+breaks ties. Training verifies the listed sample ID and class and reapplies
+the low-confidence, radius and kNN checks. The online high-confidence path and
+loss weights are shared by both policies.
+
+The per-epoch quota table reports the cap, planned count, actual count and
+correct count. Target training labels are used for audit counts only. Both
+policies log test accuracy, UAR, macro F1 and per-class recall after selection
+by target validation accuracy. Class-quota target checkpoints end in
+`_class_quota_target_best.pth`.
+
+The offline auditor reads the backbone from the training checkpoint and applies
+the original radius policy to its snapshot. Use the training log for quota
+audits, which depend on the two epoch-start scans and actual training batches.
+For a snapshot audit with a recomputed threshold:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python evaluate_pseudo_labels.py \
