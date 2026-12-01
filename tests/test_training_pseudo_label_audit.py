@@ -30,8 +30,7 @@ class TrainingPseudoLabelAuditTests(unittest.TestCase):
         report = audit.markdown(19)
         self.assertIn('第 20 轮', report)
         self.assertIn('| 最终接纳 | 3 | 2 | 66.67% | 50.00% |', report)
-        self.assertIn('| 积极 | 1 | 1 | 0 | 100.00% |', report)
-        self.assertIn('| 消极 | 1 | 0 | 1 | 0.00% |', report)
+        self.assertIn('| 半径救援汇总 |', report)
         self.assertIn('| 合计 | 2 | 1 | 1 | 50.00% |', report)
         self.assertEqual(report.count('| --- |'), 3)
 

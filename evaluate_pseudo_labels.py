@@ -1,4 +1,4 @@
-"""Read-only pseudo-label audit for experiment/emotion-prototype-radius-q85-q85.
+"""Read-only pseudo-label audit for the shared-Q90 radius experiment.
 
 Run from repository root; see --help. No training/optimizer/checkpoint writes.
 Target labels are read ONLY after every prediction and selection is frozen.
@@ -265,11 +265,10 @@ def main():
                     two_view_mean=mean, radius_enabled=radius_enabled,
                     checkpoint_sha256=digest(args.checkpoint), seed=args.seed,
                     support_threshold=bank.support_threshold, k=bank.k,
-                    radius_groups={'positive': [0, 3, 6], 'negative': [1, 2, 4, 5]},
                     radius_center='L2-normalized mean of L2-normalized source features by class',
-                    radius_rule='positive=balancedQ85; negative=balancedQ85',
-                    group_radii=bank.group_radii.cpu().tolist(),
-                    group_radius_ready=bank.group_radius_ready.cpu().tolist(),
+                    radius_rule='one class-balanced Q90, shared by every ready class',
+                    radius_quantile=0.90, shared_radius=bank.shared_radius.item(),
+                    radius_ready=bank.radius_ready.item(),
                     rescue_rule='both source and target kNN argmax agree; shared support threshold',
                     snapshot_rescue_policy='original', training_rescue_policy=training_rescue_policy,
                     cross_split_byte_and_path_overlap_check='validation-only; target duplicates allowed',

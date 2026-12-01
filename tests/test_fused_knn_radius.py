@@ -17,14 +17,30 @@ class PrototypeRadiusTests(unittest.TestCase):
         prototype = torch.tensor([1., 2.]) / (5. ** .5)
         torch.testing.assert_close(bank.class_prototypes[1], prototype)
         expected = (z.double() - prototype.double()).norm(dim=1).max()
-        torch.testing.assert_close(bank.group_radii[1], expected)
+        torch.testing.assert_close(bank.shared_radius, expected)
         self.assertFalse(bank.radius_accepts(features[-1:], torch.tensor([1])).item())
         self.assertEqual(bank.class_counts.tolist(), [30, 3, 0])
         self.assertEqual(bank.class_center_ready.tolist(), [True, True, False])
-        bank.group_radii.fill_(.1)
+        bank.shared_radius.fill_(.1)
         query = torch.tensor([[5., 0.]] * 5)
         self.assertEqual(bank.radius_accepts(query, torch.tensor([0, 1, 2, -1, 3])).tolist(),
                          [True, False, False, False, False])
+
+    def test_shared_radius_is_class_balanced_q90(self):
+        bank = FusedKNNBank(2, 2)
+        angles = torch.arange(1, 11) * .05
+        angles = torch.cat((angles, -angles))
+        spread = torch.stack((angles.sin(), angles.cos()), dim=1)
+        features = torch.cat((torch.tensor([[1., 0.]]).repeat(100, 1), spread))
+        bank.set_source_memory(features, torch.tensor([0] * 100 + [1] * 20))
+
+        # The compact class carries half the mass. The 16th of 20 points
+        # reaches Q90 in the spread class. Q85 would use the 14th point.
+        points = bank.source_features[-20:].double()
+        distances = (points - bank.class_prototypes[1].double()).norm(dim=1).sort().values
+        self.assertEqual(bank.shared_radius.ndim, 0)
+        torch.testing.assert_close(bank.shared_radius, distances[15])
+        self.assertGreater(bank.shared_radius.item(), distances[13].item())
 
     def test_scale_invariance_and_class_duplication(self):
         features = torch.tensor([[1., 0.], [2., .4], [3., .9],
@@ -32,13 +48,13 @@ class PrototypeRadiusTests(unittest.TestCase):
         labels = torch.tensor([0, 0, 0, 1, 1, 1])
         bank = FusedKNNBank(2, 2)
         bank.set_source_memory(features, labels)
-        centers, radius = bank.class_prototypes.clone(), bank.group_radii.clone()
+        centers, radius = bank.class_prototypes.clone(), bank.shared_radius.clone()
         bank.set_source_memory(features * torch.tensor([1., 2., 3., 4., 5., 6.])[:, None], labels)
         torch.testing.assert_close(bank.class_prototypes, centers)
-        torch.testing.assert_close(bank.group_radii, radius)
+        torch.testing.assert_close(bank.shared_radius, radius)
         bank.set_source_memory(torch.cat((features[:3].repeat(3, 1), features[3:])),
                                torch.tensor([0] * 9 + [1] * 3))
-        torch.testing.assert_close(bank.group_radii, radius)
+        torch.testing.assert_close(bank.shared_radius, radius)
 
     def test_refresh_singleton_empty_and_strict_zero_radius(self):
         bank = FusedKNNBank(2, 2)
@@ -47,17 +63,17 @@ class PrototypeRadiusTests(unittest.TestCase):
         bank.set_source_memory(torch.tensor([[1., 0.], [2., 0.], [0., 1.]]),
                                torch.tensor([0, 0, 1]))
         self.assertEqual(bank.class_center_ready.tolist(), [True, False])
-        self.assertEqual(bank.group_radii.tolist(), [0., 0.])
+        self.assertEqual(bank.shared_radius.item(), 0.)
         self.assertFalse(bank.radius_accepts(torch.tensor([[1., 0.]]), torch.tensor([0])).item())
         bank.set_source_memory(torch.empty(0, 2), torch.empty(0, dtype=torch.long))
-        self.assertFalse(bank.group_radius_ready.any().item())
+        self.assertFalse(bank.radius_ready.item())
 
     def test_cancelled_prototype_cannot_rescue(self):
         bank = FusedKNNBank(2, 2)
         bank.set_source_memory(torch.tensor([[1., 0.], [-1., 0.]]), torch.tensor([0, 0]))
         self.assertEqual(bank.class_counts.tolist(), [2, 0])
         self.assertFalse(bank.class_center_ready.any().item())
-        self.assertFalse(bank.group_radius_ready.any().item())
+        self.assertFalse(bank.radius_ready.item())
 
 
 class SharedIntegrationTests(unittest.TestCase):
@@ -67,7 +83,7 @@ class SharedIntegrationTests(unittest.TestCase):
         self.assertIn('scores = torch.cat((conf1, conf2), dim=0)', source)
         self.assertNotIn('doubsle', source)
         self.assertIn('radius_candidates=radius_candidates', source)
-        self.assertIn('Positive_R', source)
+        self.assertIn('Shared_R', source)
 
 
 if __name__ == '__main__':

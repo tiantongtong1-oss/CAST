@@ -2,9 +2,6 @@
 
 import numpy as np
 
-from emotion_radius import NEGATIVE_CLASSES, POSITIVE_CLASSES
-
-
 CLASS_NAMES = ('惊讶', '恐惧', '厌恶', '开心', '悲伤', '愤怒', '中性')
 STAGES = {
     'before': '筛选前',
@@ -12,7 +9,7 @@ STAGES = {
     'confidence': '高置信候选',
     'confidence_knn': '高置信路径通过融合 kNN',
     'low_confidence': '双视图一致的低置信样本',
-    'radius_candidates': '通过分组半径',
+    'radius_candidates': '通过共享半径',
     'radius_final': '通过半径及严格双域 kNN',
     'final': '最终接纳',
     'rejected': '最终未接纳',
@@ -88,15 +85,10 @@ class TrainingPseudoLabelAudit:
 
         lines.extend([
             '',
-            '| 半径组 | 最终救援数 | 正确数 | 错误数 | 正确率 |',
+            '| 半径救援汇总 | 最终救援数 | 正确数 | 错误数 | 正确率 |',
             '| --- | ---: | ---: | ---: | ---: |',
         ])
-        for label, ids in (
-            ('积极', POSITIVE_CLASSES),
-            ('消极', NEGATIVE_CLASSES),
-            ('合计', range(len(CLASS_NAMES))),
-        ):
-            rescued = self.counts['radius_final'][list(ids)].sum()
-            correct = self.correct['radius_final'][list(ids)].sum()
-            lines.append(f'| {label} | {rescued} | {correct} | {rescued - correct} | {rate(correct, rescued)} |')
+        rescued = self.counts['radius_final'].sum()
+        correct = self.correct['radius_final'].sum()
+        lines.append(f'| 合计 | {rescued} | {correct} | {rescued - correct} | {rate(correct, rescued)} |')
         return '\n'.join(lines)

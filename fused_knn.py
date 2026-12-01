@@ -1,6 +1,6 @@
 """Equal-weight source true-label and target teacher-probability kNN fusion."""
 import torch
-from emotion_radius import grouped_radii
+from emotion_radius import balanced_quantile
 from torch import nn
 import torch.nn.functional as F
 
@@ -13,11 +13,8 @@ class FusedKNNBank(nn.Module):
         self.register_buffer('class_prototypes', torch.zeros(num_classes, feature_dim))
         self.register_buffer('class_center_ready', torch.zeros(num_classes, dtype=torch.bool))
         self.register_buffer('class_counts', torch.zeros(num_classes, dtype=torch.long))
-        self.register_buffer('group_radii', torch.zeros(2, dtype=torch.float64))
-        self.register_buffer('group_radius_ready', torch.zeros(2, dtype=torch.bool))
-        # 0: surprise/happy/neutral; 1: fear/disgust/sad/angry.
-        self.register_buffer('class_radius_group', torch.tensor(
-            [0 if c in (0, 3, 6) else 1 for c in range(num_classes)], dtype=torch.long))
+        self.register_buffer('shared_radius', torch.zeros((), dtype=torch.float64))
+        self.register_buffer('radius_ready', torch.tensor(False))
         self.num_classes = num_classes
         self.k = k
         self.support_threshold = float(support_threshold)
@@ -35,12 +32,12 @@ class FusedKNNBank(nn.Module):
         valid &= (labels >= 0) & (labels < self.num_classes)
         self.source_features = F.normalize(features[valid], dim=1).contiguous()
         self.source_labels = labels[valid].clone()
-        self.group_radii.zero_()
-        self.group_radius_ready.zero_()
+        self.shared_radius.zero_()
+        self.radius_ready.zero_()
         self.class_prototypes.zero_()
         self.class_center_ready.zero_()
         self.class_counts.zero_()
-        class_distances_for_groups = {}
+        class_distances = {}
         for c in range(self.num_classes):
             z = self.source_features[self.source_labels.eq(c)]
             self.class_counts[c] = z.size(0)
@@ -54,13 +51,12 @@ class FusedKNNBank(nn.Module):
             self.class_prototypes[c].copy_(prototype)
             self.class_center_ready[c] = True
             distances = (z.double() - prototype.double()).norm(dim=1)
-            class_distances_for_groups[c] = distances.cpu().tolist()
+            class_distances[c] = distances.cpu().tolist()
 
-        radii = grouped_radii(class_distances_for_groups)
-        for group, radius in enumerate(radii):
-            if radius is not None:
-                self.group_radii[group] = radius
-                self.group_radius_ready[group] = True
+        radius = balanced_quantile(class_distances, range(self.num_classes), .90)
+        if radius is not None:
+            self.shared_radius.fill_(radius)
+            self.radius_ready.fill_(True)
 
     @torch.no_grad()
     def set_target_memory(self, features, probabilities, sample_ids):
@@ -88,9 +84,8 @@ class FusedKNNBank(nn.Module):
         safe = labels.clamp(0, self.num_classes - 1)
         z = F.normalize(torch.nan_to_num(features), dim=1)
         distances = (z.double() - self.class_prototypes[safe].double()).norm(dim=1)
-        groups = self.class_radius_group[safe]
-        return (valid & self.group_radius_ready[groups] & self.class_center_ready[safe]
-                & (distances < self.group_radii[groups]))
+        return (valid & self.radius_ready & self.class_center_ready[safe]
+                & (distances < self.shared_radius))
 
     @torch.no_grad()
     def select(self, features, labels, confidence_mask, agreement_mask, sample_ids,

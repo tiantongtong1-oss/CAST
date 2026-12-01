@@ -44,6 +44,16 @@ flag expects a full CAST model, including its expression classifier. Use
 of 32 for each. The trainer writes logs under `logs/` and checkpoints under
 `models/rafdb_fer/`.
 
+### Shared Q90 radius
+
+After each source-memory refresh, compute the distances from L2-normalized
+source features to their own normalized class prototypes. Give each ready
+class equal total weight, and take the first observed distance at the
+weighted 90th percentile. All classes share this scalar radius. A low-confidence
+target candidate uses its predicted class's source prototype and must satisfy
+a strict distance < R. The quantile uses source training labels only. This is
+the shared-radius rule from the balanced common-radius v29 experiment.
+
 ### Compare the two radius rescue policies
 
 Run both policies with the same CAST source checkpoint, splits and target-stage
@@ -53,8 +63,8 @@ creates timestamped logs under `logs/` in the repository.
 
 | Argument | Radius rescue |
 | --- | --- |
-| `--rescue_policy original` | Original Q85/Q85 with strict source and target kNN |
-| `--rescue_policy class_quota` (default) | Q85/Q85 with strict dual-domain kNN, two-epoch agreement and per-class caps |
+| `--rescue_policy original` | Shared Q90 with strict source and target kNN |
+| `--rescue_policy class_quota` (default) | Shared Q90 with strict dual-domain kNN, two-epoch agreement and per-class caps |
 
 In class-quota mode, each epoch starts with a scan of the EMA teacher's
 predictions on the original view and one weakly augmented view of FER train
@@ -63,7 +73,7 @@ that pass fused kNN, and `m` the median of the positive counts. The cap is
 `min(max(0, floor(m - n)), max(5, ceil(0.2 * n)))` and is zero for every class
 when all counts are zero. A candidate must agree in both views in the current
 and previous epoch-start scans and keep the same class. It must currently be
-below the high-confidence threshold and pass the Q85 group radius and strict
+below the high-confidence threshold and pass the shared Q90 radius and strict
 dual-domain kNN. Within a class, the plan ranks candidates by fused support,
 then by the lower of the two confidence scores, both descending. Sample ID
 breaks ties. Training verifies the listed sample ID and class and reapplies
@@ -73,8 +83,8 @@ loss weights are shared by both policies.
 The per-epoch quota table reports the cap, planned count, actual count and
 correct count. Target training labels are used for audit counts only. Both
 policies log test accuracy, UAR, macro F1 and per-class recall after selection
-by target validation accuracy. Class-quota target checkpoints end in
-`_class_quota_target_best.pth`.
+by target validation accuracy. Target checkpoints include `sharedq90`, and class-quota target checkpoints
+end in `_class_quota_target_best.pth`. Existing source checkpoint names are accepted.
 
 The offline auditor reads the backbone from the training checkpoint and applies
 the original radius policy to its snapshot. Use the training log for quota
@@ -83,7 +93,7 @@ For a snapshot audit with a recomputed threshold:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python evaluate_pseudo_labels.py \
-  --checkpoint models/rafdb_fer/ir50_rafdb_fer_globaltau_fusedknn_l2_classproto_emotionr_q85q85_trainaudit_target_best.pth \
+  --checkpoint models/rafdb_fer/ir50_rafdb_fer_globaltau_fusedknn_l2_classproto_sharedq90_trainaudit_target_best.pth \
   --source_path /path/to/raf-basic --target_path /path/to/fer2013 \
   --output_dir audit_ir50 --batch_size 32 --recompute_threshold
 ```

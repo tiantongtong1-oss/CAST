@@ -35,24 +35,26 @@ except ImportError:
 
 
 @unittest.skipIf(torch is None, 'PyTorch unavailable')
-class GroupRoutingTests(unittest.TestCase):
-    def test_each_label_routes_to_group_and_own_prototype(self):
+class SharedRadiusRoutingTests(unittest.TestCase):
+    def test_every_label_shares_one_radius_and_uses_own_prototype(self):
         bank = FusedKNNBank(2)
         bank.class_prototypes[:] = torch.tensor([1., 0.])
         bank.class_center_ready.fill_(True)
-        bank.group_radius_ready.fill_(True)
-        bank.group_radii[:] = torch.tensor([.1, .5])
+        bank.radius_ready.fill_(True)
+        bank.shared_radius.fill_(.1)
         queries = torch.tensor([[1., .25]]).repeat(7, 1)
         self.assertEqual(bank.radius_accepts(queries, torch.arange(7)).tolist(),
-                         [False, True, True, False, True, True, False])
+                         [False] * 7)
+        bank.shared_radius.fill_(.5)
+        self.assertEqual(bank.radius_accepts(queries, torch.arange(7)).tolist(), [True] * 7)
         bank.class_prototypes[1] = torch.tensor([-1., 0.])
         self.assertFalse(bank.radius_accepts(queries[:1], torch.tensor([1])).item())
 
-    def test_empty_refresh_clears_group_readiness(self):
+    def test_empty_refresh_clears_radius_readiness(self):
         bank = FusedKNNBank(2)
-        bank.group_radius_ready.fill_(True)
+        bank.radius_ready.fill_(True)
         bank.set_source_memory(torch.empty(0, 2), torch.empty(0, dtype=torch.long))
-        self.assertFalse(bank.group_radius_ready.any().item())
+        self.assertFalse(bank.radius_ready.item())
 
 
 if __name__ == '__main__':

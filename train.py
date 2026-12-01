@@ -89,7 +89,7 @@ def parse_args(argv=None):
                         help='epochs used to linearly ramp prototype loss to full weight')
 
     parser.add_argument('--rescue_warmup_epochs', type=int, default=3,
-                        help='epoch index to enable emotion-group radius fallback')
+                        help='epoch index to enable shared Q90 radius fallback')
     parser.add_argument('--rescue_policy', choices=('original', 'class_quota'),
                         default='class_quota',
                         help='use original radius rescue or limit rescue by class and temporal agreement')
@@ -279,7 +279,7 @@ def initialize_source_prototypes(teacher, feature_hook, loader, prototype_bank):
 
 @torch.no_grad()
 def refresh_source_prototypes(teacher, feature_hook, loader, prototype_bank, reliability_bank):
-    """Refresh source prototypes and class-balanced emotion-group Q85/Q85 radii."""
+    """Refresh source prototypes and the class-balanced shared Q90 radius."""
     teacher.eval()
     device = next(teacher.parameters()).device
     source_features, source_labels = [], []
@@ -317,12 +317,12 @@ def run_training():
     target_best_path = os.path.join(
         model_path,
         args.backbone + '_' + args.data1 + '_' + args.data2
-        + '_globaltau_fusedknn_l2_classproto_emotionr_q85q85_trainaudit'
+        + '_globaltau_fusedknn_l2_classproto_sharedq90_trainaudit'
         + rescue_suffix + '_target_best.pth'
     )
 
     print('---------------------------------------------------------------------------------------')
-    print('EMA + Original/Augmented + Global Two-View Mean + Source/Target Soft Fusion KNN + Class Prototypes / Emotion-group Q85/Q85 R: '
+    print('EMA + Original/Augmented + Global Two-View Mean + Source/Target Soft Fusion KNN + Class Prototypes / Shared Q90 R: '
           '%s with source %s and target %s' %
           (args.backbone, args.data1, args.data2))
     print('alpha:%s beta:%s gamma:%s ema:%s fixed_lambda:%s dynamic_lambda:[%s -> %s] ramp_epochs:%s' %
@@ -331,7 +331,7 @@ def run_training():
     print('prototype weight:%s temp:%s momentum:%s source_anchor:%s warmup:%s ramp:%s' %
           (args.proto_weight, args.proto_temperature, args.proto_momentum,
            args.proto_source_anchor, args.proto_warmup_epochs, args.proto_ramp_epochs))
-    print('半径补救：正负组均取 Q85，候选须通过严格双域 kNN。')
+    print('半径补救：七类共享类别平衡 Q90 半径，候选须通过严格双域 kNN。')
     print('Radius rescue policy: %s' % args.rescue_policy)
     if args.epochs > 0:
         print('伪标签正确率在实际训练中统计，训练结束后输出最佳目标域验证轮次的三张表。')
@@ -567,8 +567,8 @@ def run_training():
               (i, global_mean, current_lambda, raw_global_threshold,
                thresholds[0].item(), threshold_sample_count))
         print('[Target Epoch %d] Radius_Enabled: %s' % (i, enable_radius))
-        print('[Target Epoch %d] Positive_R: %.8f Negative_R: %.8f' %
-              (i, reliability_bank.group_radii[0].item(), reliability_bank.group_radii[1].item()))
+        print('[Target Epoch %d] Shared_R: %.8f Radius_Ready: %s' %
+              (i, reliability_bank.shared_radius.item(), reliability_bank.radius_ready.item()))
 
         model.train()
         source_train_iter = iter(train_loader_source)
