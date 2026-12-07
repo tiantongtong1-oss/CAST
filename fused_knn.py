@@ -1,4 +1,6 @@
 """Equal-weight source true-label and target teacher-probability kNN fusion."""
+import math
+
 import torch
 from emotion_radius import balanced_quantile
 from torch import nn
@@ -6,10 +8,13 @@ import torch.nn.functional as F
 
 
 class FusedKNNBank(nn.Module):
-    def __init__(self, feature_dim, num_classes=7, support_threshold=0.7, k=11):
+    def __init__(self, feature_dim, num_classes=7, support_threshold=0.7, k=11,
+                 *, radius_prototype_decay=0.0):
         super().__init__()
         if not 0 <= support_threshold <= 1 or k < 1:
             raise ValueError('support threshold must be in [0,1] and k positive')
+        if not math.isfinite(radius_prototype_decay) or radius_prototype_decay < 0:
+            raise ValueError('radius_prototype_decay must be finite and nonnegative')
         self.register_buffer('class_prototypes', torch.zeros(num_classes, feature_dim))
         self.register_buffer('class_center_ready', torch.zeros(num_classes, dtype=torch.bool))
         self.register_buffer('class_counts', torch.zeros(num_classes, dtype=torch.long))
@@ -18,6 +23,7 @@ class FusedKNNBank(nn.Module):
         self.num_classes = num_classes
         self.k = k
         self.support_threshold = float(support_threshold)
+        self.radius_prototype_decay = float(radius_prototype_decay)
         self.register_buffer('source_features', torch.empty(0, feature_dim), persistent=False)
         self.register_buffer('source_labels', torch.empty(0, dtype=torch.long), persistent=False)
         self.register_buffer('memory_features', torch.empty(0, feature_dim), persistent=False)
@@ -43,11 +49,18 @@ class FusedKNNBank(nn.Module):
             self.class_counts[c] = z.size(0)
             if z.size(0) < 2:
                 continue
-            # Same definition as the source prototypes in PrototypeBank.
             feature_sum = z.sum(dim=0)
             if feature_sum.norm().item() <= 1e-8:
                 continue
             prototype = F.normalize(feature_sum, dim=0)
+            if self.radius_prototype_decay > 0:
+                distances = (z.double() - prototype.double()).norm(dim=1)
+                # A common shift cancels when the weighted sum is normalized.
+                scaled = (distances - distances.min()) / distances.max().clamp_min(1e-8)
+                weights = torch.exp(-self.radius_prototype_decay * scaled).to(z)
+                weighted_sum = (weights[:, None] * z).sum(dim=0)
+                if weighted_sum.norm().item() > 1e-8:
+                    prototype = F.normalize(weighted_sum, dim=0)
             self.class_prototypes[c].copy_(prototype)
             self.class_center_ready[c] = True
             distances = (z.double() - prototype.double()).norm(dim=1)

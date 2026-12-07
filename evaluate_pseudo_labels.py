@@ -116,6 +116,8 @@ def main():
     p.add_argument('--backbone', choices=Networks.BACKBONES)
     p.add_argument('--weights', choices=['auto', 'model', 'ema_teacher'], default='auto')
     p.add_argument('--epoch_index', type=int, default=None, help='Zero-based radius/schedule epoch; defaults to checkpoint epoch')
+    p.add_argument('--radius_prototype_decay', type=float,
+                   help='Override the checkpoint distance decay for a fixed-snapshot comparison')
     threshold = p.add_mutually_exclusive_group(required=True)
     threshold.add_argument('--threshold', type=float, help='Actual smoothed Global_Threshold from training log')
     threshold.add_argument('--recompute_threshold', action='store_true', help='Use lambda * current two-view mean, WITHOUT historical threshold EMA')
@@ -149,6 +151,11 @@ def main():
     # Repository checkpoints contain tensors, primitives, dicts and lists only.
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
     config = checkpoint.get('args', {})
+    radius_prototype_decay = args.radius_prototype_decay
+    if radius_prototype_decay is None:
+        radius_prototype_decay = config.get('radius_prototype_decay', 0.0)
+    if not math.isfinite(radius_prototype_decay) or radius_prototype_decay < 0:
+        p.error('radius_prototype_decay must be finite and nonnegative')
     training_rescue_policy = config.get('rescue_policy', 'original')
     if training_rescue_policy == 'class_quota':
         print('Snapshot uses original radius rescue. See training logs for the class-quota audit.')
@@ -198,8 +205,10 @@ def main():
     model = Networks.Model(backbone=backbone, num_classes=7, pretrained=False).to(device)
     model.load_state_dict(checkpoint[key], strict=True)
     model.eval().requires_grad_(False)
-    bank = FusedKNNBank(model.fc.in_features, 7,
-                        config.get('knn_support_threshold', .7)).to(device)
+    bank = FusedKNNBank(
+        model.fc.in_features, 7, config.get('knn_support_threshold', .7),
+        radius_prototype_decay=radius_prototype_decay,
+    ).to(device)
     with torch.inference_mode():
         sf, sy = [], []
         for images, labels in loader(source):
@@ -265,7 +274,8 @@ def main():
                     two_view_mean=mean, radius_enabled=radius_enabled,
                     checkpoint_sha256=digest(args.checkpoint), seed=args.seed,
                     support_threshold=bank.support_threshold, k=bank.k,
-                    radius_center='L2-normalized mean of L2-normalized source features by class',
+                    radius_center='L2-normalized class mean of L2-normalized source features, with optional distance weighting',
+                    radius_prototype_decay=bank.radius_prototype_decay,
                     radius_rule='one class-balanced Q90, shared by every ready class',
                     radius_quantile=0.90, shared_radius=bank.shared_radius.item(),
                     radius_ready=bank.radius_ready.item(),

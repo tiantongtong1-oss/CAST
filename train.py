@@ -1,6 +1,7 @@
 import warnings
 warnings.filterwarnings('ignore')
 import argparse
+import math
 import os
 import random
 import numpy as np
@@ -94,9 +95,13 @@ def parse_args(argv=None):
                         default='class_quota',
                         help='use original radius rescue or limit rescue by class and temporal agreement')
     parser.add_argument('--knn_support_threshold', type=float, default=0.7)
+    parser.add_argument('--radius_prototype_decay', type=float, default=0.0,
+                        help='distance decay for source radius prototypes (0 uses the class mean)')
     args = parser.parse_args(argv)
     if not 0 <= args.knn_support_threshold <= 1:
         parser.error('knn_support_threshold must be in [0,1]')
+    if not math.isfinite(args.radius_prototype_decay) or args.radius_prototype_decay < 0:
+        parser.error('radius_prototype_decay must be finite and nonnegative')
     if args.lambda_ramp_epochs is None:
         args.lambda_ramp_epochs = max(args.epochs, 1)
     try:
@@ -336,6 +341,7 @@ def run_training():
     if args.epochs > 0:
         print('伪标签正确率在实际训练中统计，训练结束后输出最佳目标域验证轮次的三张表。')
     print('KNN fusion support threshold: %s' % args.knn_support_threshold)
+    print('Radius prototype distance decay: %s' % args.radius_prototype_decay)
     print('---------------------------------------------------------------------------------------')
 
     default_train_batch = 32 if args.backbone == 'ir50' else 128
@@ -519,6 +525,7 @@ def run_training():
 
     reliability_bank = FusedKNNBank(
         model.fc.in_features, class_num, args.knn_support_threshold,
+        radius_prototype_decay=args.radius_prototype_decay,
     ).cuda()
     best_target_val_acc = -1.0
     best_pseudo_label_audit = None

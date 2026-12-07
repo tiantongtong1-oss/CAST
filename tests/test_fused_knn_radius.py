@@ -42,6 +42,30 @@ class PrototypeRadiusTests(unittest.TestCase):
         torch.testing.assert_close(bank.shared_radius, distances[15])
         self.assertGreater(bank.shared_radius.item(), distances[13].item())
 
+    def test_distance_weighting_recomputes_radius_using_all_source_features(self):
+        features = torch.tensor([[1., 0.], [2., 0.], [0., 1.]])
+        labels = torch.zeros(3, dtype=torch.long)
+        baseline = FusedKNNBank(2, 1)
+        baseline.set_source_memory(features, labels)
+        weighted = FusedKNNBank(2, 1, radius_prototype_decay=1.0)
+        weighted.set_source_memory(features, labels)
+
+        points = baseline.source_features.double()
+        distances = (points - baseline.class_prototypes[0].double()).norm(dim=1)
+        weights = (-distances / distances.max()).exp()
+        expected = torch.nn.functional.normalize((weights[:, None] * points).sum(dim=0), dim=0)
+        torch.testing.assert_close(weighted.class_prototypes[0], expected.float())
+        self.assertGreater(weighted.class_prototypes[0, 0].item(),
+                           baseline.class_prototypes[0, 0].item())
+        expected_radius = (points - weighted.class_prototypes[0].double()).norm(dim=1).max()
+        torch.testing.assert_close(weighted.shared_radius, expected_radius)
+        torch.testing.assert_close(weighted.source_features, baseline.source_features)
+
+    def test_distance_decay_must_be_finite_and_nonnegative(self):
+        for value in (-1.0, float('inf'), float('nan')):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'radius_prototype_decay'):
+                FusedKNNBank(2, radius_prototype_decay=value)
+
     def test_scale_invariance_and_class_duplication(self):
         features = torch.tensor([[1., 0.], [2., .4], [3., .9],
                                  [0., 1.], [.2, 2.], [.6, 3.]])
