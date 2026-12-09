@@ -101,6 +101,8 @@ def parse_args(argv=None):
                         help='grayscale probability for labeled source images during target-stage training')
     parser.add_argument('--global_threshold_offset', type=float, default=0.0,
                         help='offset applied to the global confidence threshold after EMA smoothing')
+    parser.add_argument('--rejected_consistency_weight', type=float, default=0.0,
+                        help='cosine feature consistency weight for rejected target samples')
     args = parser.parse_args(argv)
     if not 0 <= args.knn_support_threshold <= 1:
         parser.error('knn_support_threshold must be in [0,1]')
@@ -110,6 +112,8 @@ def parse_args(argv=None):
         parser.error('source_grayscale_prob must be in [0,1]')
     if not 0 <= args.global_threshold_offset <= 1:
         parser.error('global_threshold_offset must be in [0,1]')
+    if not math.isfinite(args.rejected_consistency_weight) or args.rejected_consistency_weight < 0:
+        parser.error('rejected_consistency_weight must be finite and nonnegative')
     if args.lambda_ramp_epochs is None:
         args.lambda_ramp_epochs = max(args.epochs, 1)
     try:
@@ -186,6 +190,23 @@ def classifier_modulation_loss(model):
     cosine = weight.mm(weight.t()) / norm.mm(norm.t())
     matrix = cosine - torch.eye(weight.size(0), device=weight.device)
     return torch.mean((matrix + 1.0) / 2.0)
+
+
+def rejected_feature_consistency(backbone, weak_images, teacher_features, rejected_mask):
+    """Match weak Student features to original EMA features for rejected targets."""
+    rejected_images = weak_images[rejected_mask]
+    if rejected_images.size(0) == 0:
+        return teacher_features.new_zeros(())
+
+    # Evaluate the auxiliary view without updating the backbone's BatchNorm statistics.
+    was_training = backbone.training
+    backbone.eval()
+    try:
+        student_features = backbone(rejected_images)
+    finally:
+        backbone.train(was_training)
+    teacher_targets = teacher_features.detach()[rejected_mask]
+    return (1.0 - F.cosine_similarity(student_features, teacher_targets, dim=1)).mean()
 
 
 def calculate_target_thresholds(model, loader, class_num, threshold_lambda, feature_hook,
@@ -355,6 +376,7 @@ def run_training():
     print('Radius prototype distance decay: %s' % args.radius_prototype_decay)
     print('Source grayscale probability (target stage): %s' % args.source_grayscale_prob)
     print('Global confidence threshold offset: %s' % args.global_threshold_offset)
+    print('Rejected target feature consistency weight: %s' % args.rejected_consistency_weight)
     print('---------------------------------------------------------------------------------------')
 
     default_train_batch = 32 if args.backbone == 'ir50' else 128
@@ -602,6 +624,7 @@ def run_training():
         train_loss2 = 0.0
         train_loss3 = 0.0
         train_proto_loss = 0.0
+        train_rejected_loss = 0.0
         batch_count = 0
         pseudo_label_audit = TrainingPseudoLabelAudit()
 
@@ -698,6 +721,12 @@ def run_training():
                 + weight_loss * args.w3
                 + proto_loss * current_proto_weight
             )
+            if args.rejected_consistency_weight > 0:
+                rejected_loss = rejected_feature_consistency(
+                    model.feature, augmented, teacher_reference_features, ~final_mask,
+                )
+                loss = loss + args.rejected_consistency_weight * rejected_loss
+                train_rejected_loss += rejected_loss.detach().item()
             #反向传播
             loss.backward()
             optimizer.step()
@@ -717,6 +746,10 @@ def run_training():
             batch_count += 1
         if rescue_plan is not None:
             print(pseudo_label_audit.rescue_plan_markdown(i, rescue_plan))
+        if args.rejected_consistency_weight > 0:
+            print('[Target Epoch %d] Rejected Feature Consistency Loss: %.4f. Samples: %d' %
+                  (i, train_rejected_loss / max(batch_count, 1),
+                   pseudo_label_audit.counts['rejected'].sum()))
         scheduler.step()
         print('[Target Epoch %d] Classification Loss: %.3f Affinity Loss: %.3f '
               'Weight Loss: %.3f Prototype Loss: %.3f ProtoWeight: %.4f LR: %.6f' %
