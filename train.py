@@ -97,11 +97,19 @@ def parse_args(argv=None):
     parser.add_argument('--knn_support_threshold', type=float, default=0.7)
     parser.add_argument('--radius_prototype_decay', type=float, default=0.0,
                         help='distance decay for source radius prototypes (0 uses the class mean)')
+    parser.add_argument('--source_grayscale_prob', type=float, default=0.0,
+                        help='grayscale probability for labeled source images during target-stage training')
+    parser.add_argument('--global_threshold_offset', type=float, default=0.0,
+                        help='offset applied to the global confidence threshold after EMA smoothing')
     args = parser.parse_args(argv)
     if not 0 <= args.knn_support_threshold <= 1:
         parser.error('knn_support_threshold must be in [0,1]')
     if not math.isfinite(args.radius_prototype_decay) or args.radius_prototype_decay < 0:
         parser.error('radius_prototype_decay must be finite and nonnegative')
+    if not 0 <= args.source_grayscale_prob <= 1:
+        parser.error('source_grayscale_prob must be in [0,1]')
+    if not 0 <= args.global_threshold_offset <= 1:
+        parser.error('global_threshold_offset must be in [0,1]')
     if args.lambda_ramp_epochs is None:
         args.lambda_ramp_epochs = max(args.epochs, 1)
     try:
@@ -125,7 +133,7 @@ def parse_args(argv=None):
 
 
 #图像预处理、数据增强生成 弱增强 weak、强增强 strong、测试预处理 test
-def build_transforms(backbone='mobilenet_v2'):
+def build_transforms(backbone='mobilenet_v2', *, weak_grayscale_prob=0.0):
     # 对图像的 RGB 三个通道做标准化
     if backbone == 'ir50':
         resize_size, crop_size = 128, Networks.IR50.input_size
@@ -137,8 +145,11 @@ def build_transforms(backbone='mobilenet_v2'):
             std=[0.229, 0.224, 0.225],
         )
     # 弱增强
-    weak = transforms.Compose([
-        transforms.ToPILImage(),
+    weak_start = [transforms.ToPILImage()]
+    if weak_grayscale_prob > 0:
+        # On an RGB PIL image, RandomGrayscale returns three identical channels.
+        weak_start.append(transforms.RandomGrayscale(p=weak_grayscale_prob))
+    weak = transforms.Compose(weak_start + [
         transforms.Resize((resize_size, resize_size)),
         transforms.RandomCrop(crop_size),
         transforms.RandomHorizontalFlip(p=0.5),
@@ -342,6 +353,8 @@ def run_training():
         print('伪标签正确率在实际训练中统计，训练结束后输出最佳目标域验证轮次的三张表。')
     print('KNN fusion support threshold: %s' % args.knn_support_threshold)
     print('Radius prototype distance decay: %s' % args.radius_prototype_decay)
+    print('Source grayscale probability (target stage): %s' % args.source_grayscale_prob)
+    print('Global confidence threshold offset: %s' % args.global_threshold_offset)
     print('---------------------------------------------------------------------------------------')
 
     default_train_batch = 32 if args.backbone == 'ir50' else 128
@@ -533,6 +546,11 @@ def run_training():
     previous_global_threshold = None
     previous_agreed_labels = None
 
+    if args.source_grayscale_prob > 0:
+        source_train.transform, _, _ = build_transforms(
+            args.backbone, weak_grayscale_prob=args.source_grayscale_prob,
+        )
+
     for i in range(args.epochs):
         current_lambda = lambda_for_epoch(
             i, args.lambda_ramp_epochs, args.lambda_start,
@@ -548,7 +566,8 @@ def run_training():
         previous_global_threshold = smooth_global_threshold(
             raw_global_threshold, previous_global_threshold, momentum=0.8,
         )
-        thresholds.fill_(previous_global_threshold)
+        applied_threshold = min(previous_global_threshold + args.global_threshold_offset, 1.0)
+        thresholds.fill_(applied_threshold)
         current_proto_weight = prototype_weight_for_epoch(
             i, args.proto_weight, args.proto_warmup_epochs, args.proto_ramp_epochs
         )
