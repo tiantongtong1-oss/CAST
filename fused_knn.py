@@ -8,6 +8,8 @@ import torch.nn.functional as F
 
 
 class FusedKNNBank(nn.Module):
+    radius_competitor_ratio = 0.90
+
     def __init__(self, feature_dim, num_classes=7, support_threshold=0.7, k=11,
                  *, radius_prototype_decay=0.0):
         super().__init__()
@@ -90,15 +92,30 @@ class FusedKNNBank(nn.Module):
 
     @torch.no_grad()
     def radius_accepts(self, features, labels):
+        """Require shared Q90 and a distance advantage over the nearest competing class."""
         features = features.detach().to(self.class_prototypes)
         labels = labels.to(device=features.device, dtype=torch.long)
         valid = torch.isfinite(features).all(dim=1) & (features.norm(dim=1) > 1e-8)
         valid &= (labels >= 0) & (labels < self.num_classes)
         safe = labels.clamp(0, self.num_classes - 1)
         z = F.normalize(torch.nan_to_num(features), dim=1)
-        distances = (z.double() - self.class_prototypes[safe].double()).norm(dim=1)
-        return (valid & self.radius_ready & self.class_center_ready[safe]
-                & (distances < self.shared_radius))
+        prototypes = self.class_prototypes.double()
+        distances = (z.double() - prototypes[safe]).norm(dim=1)
+        candidate = valid & self.radius_ready & self.class_center_ready[safe]
+        candidate &= distances < self.shared_radius
+        rows = candidate.nonzero(as_tuple=True)[0]
+        if rows.numel() == 0:
+            return candidate
+
+        competing = self.class_center_ready.unsqueeze(0) & (
+            torch.arange(self.num_classes, device=z.device) != safe[rows, None]
+        )
+        competing_distances = (z[rows, None].double() - prototypes).norm(dim=2)
+        nearest_other = competing_distances.masked_fill(~competing, float('inf')).amin(dim=1)
+        candidate[rows] = torch.isfinite(nearest_other) & (
+            distances[rows] <= self.radius_competitor_ratio * nearest_other
+        )
+        return candidate
 
     @torch.no_grad()
     def select(self, features, labels, confidence_mask, agreement_mask, sample_ids,
