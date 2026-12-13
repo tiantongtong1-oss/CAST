@@ -12,6 +12,7 @@ from sklearn.metrics import f1_score
 
 import Networks
 from dataset import RafDataSet, FER
+from expw import ExpW, prepare_splits
 from ema_utils import create_ema_teacher, select_dual_view_pseudo_labels, update_ema_teacher
 from prototype_utils import FeatureHook, PrototypeBank, prototype_weight_for_epoch
 from fused_knn import FusedKNNBank
@@ -41,11 +42,13 @@ def _init_fn(worker_id):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--data1', type=str, default='rafdb', help='source data')
-    parser.add_argument('--data2', type=str, default='fer', help='target data')
+    parser.add_argument('--data2', choices=('fer', 'expw'), default='fer', help='target data')
     parser.add_argument('--source_path', type=str,
                         default='/workspace/ttt/code/test-upload-clean/datesets/raf-basic')
     parser.add_argument('--target_path', type=str,
-                        default='/workspace/ttt/code/data/fer2013')
+                        help='FER2013 root or ExpW directory containing annotated images')
+    parser.add_argument('--expw_labels', help='path to the ExpW label.lst')
+    parser.add_argument('--expw_split_seed', type=int, default=1314)
     parser.add_argument('-c', '--checkpoint', type=str, default=None, help='load model')
     parser.add_argument('--backbone', choices=Networks.BACKBONES, default='ir50')
     parser.add_argument('--ir50_weights', help='local face.evoLVe-compatible IR-50 backbone weights')
@@ -70,6 +73,10 @@ def parse_args(argv=None):
                         help='fixed EMA decay for teacher parameters and floating buffers')
     parser.add_argument('--threshold_lambda', type=float, default=None,
                         help='optional fixed lambda; overrides dynamic schedule')
+    parser.add_argument('--global_threshold_offset', type=float, default=0.0,
+                        help='offset added after smoothing the global confidence threshold')
+    parser.add_argument('--flip_test_tta', action='store_true',
+                        help='average original and horizontally flipped logits on the final test set')
     parser.add_argument('--lambda_start', type=float, default=0.9)
     parser.add_argument('--lambda_end', type=float, default=1.0)
     parser.add_argument('--lambda_ramp_epochs', type=int, default=None,
@@ -98,6 +105,13 @@ def parse_args(argv=None):
     parser.add_argument('--radius_prototype_decay', type=float, default=0.0,
                         help='distance decay for source radius prototypes (0 uses the class mean)')
     args = parser.parse_args(argv)
+    if args.data2 == 'expw':
+        if not args.target_path or not args.expw_labels:
+            parser.error('--data2 expw requires --target_path and --expw_labels')
+    elif args.target_path is None:
+        args.target_path = '/workspace/ttt/code/data/fer2013'
+    if not 0 <= args.global_threshold_offset <= 1:
+        parser.error('--global_threshold_offset must be in [0,1]')
     if not 0 <= args.knn_support_threshold <= 1:
         parser.error('knn_support_threshold must be in [0,1]')
     if not math.isfinite(args.radius_prototype_decay) or args.radius_prototype_decay < 0:
@@ -210,8 +224,8 @@ def calculate_target_thresholds(model, loader, class_num, threshold_lambda, feat
     return torch.full((class_num,), threshold), mean, stats.count, target_memory, augmented_probs
 
 
-def evaluate(model, loader, criterion, num_samples, epoch, split_name):
-    # 在 FER val/test 上算 CE、accuracy 和 confusion matrix
+def evaluate(model, loader, criterion, num_samples, epoch, split_name, *, flip_tta=False):
+    # 在目标域 val/test 上算 CE、accuracy 和 confusion matrix
     val_loss = 0.0
     iter_cnt = 0
     bingo_cnt = 0
@@ -223,6 +237,9 @@ def evaluate(model, loader, criterion, num_samples, epoch, split_name):
             imgs = imgs.cuda(non_blocking=True)
             targets = targets.cuda(non_blocking=True)
             out, _ = model(imgs, targets, None, mode='test')
+            if flip_tta:
+                flipped, _ = model(imgs.flip(dims=(-1,)), targets, None, mode='test')
+                out = (out + flipped) * 0.5
             loss = torch.mean(criterion(out, targets))
             val_loss += loss.item()
             iter_cnt += 1
@@ -237,6 +254,8 @@ def evaluate(model, loader, criterion, num_samples, epoch, split_name):
     print('[Epoch %d] Target %s accuracy: %.4f. Loss: %.3f' %
           (epoch, split_name, acc, avg_loss))
     if split_name == 'Test':
+        if flip_tta:
+            print(f'[TTA Test] {bingo_cnt}/{num_samples} = {acc:.4%}')
         recall, _ = util.make_confucion_matrix(preds, labels)
         macro_f1 = f1_score(torch.cat(labels), torch.cat(preds), labels=range(len(CLASS_NAMES)),
                             average='macro', zero_division=0)
@@ -341,6 +360,7 @@ def run_training():
     if args.epochs > 0:
         print('伪标签正确率在实际训练中统计，训练结束后输出最佳目标域验证轮次的三张表。')
     print('KNN fusion support threshold: %s' % args.knn_support_threshold)
+    print('Global confidence threshold offset: %s' % args.global_threshold_offset)
     print('Radius prototype distance decay: %s' % args.radius_prototype_decay)
     print('---------------------------------------------------------------------------------------')
 
@@ -351,8 +371,8 @@ def run_training():
 
     weak_transform, strong_transform, test_transform = build_transforms(args.backbone)
 
-    if args.data1 != 'rafdb' or args.data2 != 'fer':
-        raise ValueError('This branch implements RAF-DB -> FER2013.')
+    if args.data1 != 'rafdb':
+        raise ValueError('This branch supports RAF-DB as the source domain.')
 
     source_train = RafDataSet(
         args.source_path, phase='train', transform=weak_transform,
@@ -363,26 +383,41 @@ def run_training():
         strong_transform=None, basic_aug=False
     )
 
-    target_train = FER(
-        args.target_path, phase='train', transform=test_transform,
-        weak2_transform=weak_transform, strong_transform=strong_transform,
-        basic_aug=False, return_index=True
-    )
-    target_threshold = FER(
-        args.target_path, phase='train', transform=test_transform,
-        weak2_transform=weak_transform, strong_transform=None, basic_aug=False, return_index=True
-    )
-    target_val = FER(
-        args.target_path, phase='val', transform=test_transform,
-        strong_transform=None
-    )
-    target_test = FER(
-        args.target_path, phase='test', transform=test_transform,
-        strong_transform=None
-    )
-
-    if target_train.file_paths != target_threshold.file_paths:
-        raise RuntimeError('Target memory and training IDs must have identical path ordering')
+    if args.data2 == 'expw':
+        splits = prepare_splits(
+            args.target_path, args.expw_labels, 'expw_splits.tsv', seed=args.expw_split_seed,
+        )
+        # These two loaders share the same ordered face rows, including multi-face images.
+        target_train = ExpW(
+            args.target_path, splits['train'], test_transform,
+            weak2_transform=weak_transform, strong_transform=strong_transform, return_index=True,
+        )
+        target_threshold = ExpW(
+            args.target_path, splits['train'], test_transform,
+            weak2_transform=weak_transform, return_index=True,
+        )
+        target_val = ExpW(args.target_path, splits['val'], test_transform)
+        target_test = ExpW(args.target_path, splits['test'], test_transform)
+    else:
+        target_train = FER(
+            args.target_path, phase='train', transform=test_transform,
+            weak2_transform=weak_transform, strong_transform=strong_transform,
+            basic_aug=False, return_index=True
+        )
+        target_threshold = FER(
+            args.target_path, phase='train', transform=test_transform,
+            weak2_transform=weak_transform, strong_transform=None, basic_aug=False, return_index=True
+        )
+        target_val = FER(
+            args.target_path, phase='val', transform=test_transform,
+            strong_transform=None
+        )
+        target_test = FER(
+            args.target_path, phase='test', transform=test_transform,
+            strong_transform=None
+        )
+        if target_train.file_paths != target_threshold.file_paths:
+            raise RuntimeError('Target memory and training IDs must have identical path ordering')
 
     class_num = 7
 
@@ -548,7 +583,9 @@ def run_training():
         previous_global_threshold = smooth_global_threshold(
             raw_global_threshold, previous_global_threshold, momentum=0.8,
         )
-        thresholds.fill_(previous_global_threshold)
+        applied_threshold = min(previous_global_threshold + args.global_threshold_offset, 1.0)
+        thresholds.fill_(applied_threshold)
+        print('[Target Epoch %d] Applied_Global_Threshold: %.6f' % (i, applied_threshold))
         current_proto_weight = prototype_weight_for_epoch(
             i, args.proto_weight, args.proto_warmup_epochs, args.proto_ramp_epochs
         )
@@ -736,13 +773,18 @@ def run_training():
     student_feature_hook.close()
 
     test_acc = evaluate(
-        model, test_loader_target, criterion, len(target_test), args.epochs, 'Test'
+        model, test_loader_target, criterion, len(target_test), args.epochs, 'Test',
+        flip_tta=args.flip_test_tta,
     )
     print('best source-stage validation accuracy %.4f' % best_source_val_acc)
     if args.epochs > 0:
         print('best target-stage validation accuracy %.4f' % best_target_val_acc)
     print('selected validation accuracy %.4f' % selected_val_acc)
-    print('final target test accuracy %.4f' % test_acc)
+    print('最佳 Student 轮次：%d' % (checkpoint['epoch'] + 1))
+    if args.flip_test_tta:
+        print('final target test accuracy (Student TTA) %.4f' % test_acc)
+    else:
+        print('final target test accuracy %.4f' % test_acc)
     if best_pseudo_label_audit is not None:
         print()
         print(best_pseudo_label_audit.markdown(checkpoint['epoch']))
